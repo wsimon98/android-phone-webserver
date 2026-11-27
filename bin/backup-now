@@ -1,0 +1,52 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# backup-now - back up the server's setup (and optionally your sites) to $BACKUP_DIR.
+#
+#   backup-now               settings + scripts + every MariaDB database
+#   backup-now --with-sites  ...plus the whole $WEBROOT folder
+#
+# SECRETS ARE LEFT OUT on purpose: $BACKUP_DIR is on shared storage, which any app with
+# "All files access" can read. Not included: ~/.cloudflared/*.json, ~/.cloudflared/cert.pem,
+# ~/etc/cloudflared-token, ~/etc/ddns.conf, ~/etc/ssl/privkey.pem, ~/.ssh.
+# Keep copies of those somewhere safe yourself (a password manager is fine).
+# Keeps the newest 10 backups.
+
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+
+stamp=$(date +%Y%m%d-%H%M%S)
+mkdir -p "$BACKUP_DIR" || { echo "!! cannot write $BACKUP_DIR (did you run termux-setup-storage?)"; exit 1; }
+work=$(mktemp -d)
+
+# databases: mariadb-dump as the database admin (root, or your Termux user on some installs)
+if [ -d "$PREFIX/var/lib/mysql/mysql" ] && alive 'bin/mariadbd '; then
+    if mariadb-dump -u root --all-databases --single-transaction --routines --events > "$work/mariadb-all.sql" 2>/dev/null \
+       || mariadb-dump -u "$(whoami)" --all-databases --single-transaction --routines --events > "$work/mariadb-all.sql" 2>/dev/null; then
+        echo "  databases dumped"
+    else
+        echo "  !! database dump failed"; rm -f "$work/mariadb-all.sql"
+    fi
+fi
+crontab -l > "$work/crontab.txt" 2>/dev/null
+
+out="$BACKUP_DIR/webserver-$stamp.tar.gz"
+cd /data/data/com.termux/files || exit 1
+list="home/etc home/bin home/.termux home/.shortcuts home/.cloudflared/config.yml
+      usr/etc/nginx/nginx.conf usr/etc/php-fpm.conf usr/etc/php-fpm.d usr/etc/php usr/etc/php.ini usr/etc/my.cnf.d"
+existing=""
+for p in $list; do [ -e "$p" ] && existing="$existing $p"; done
+# shellcheck disable=SC2086
+tar czf "$out" \
+    --exclude='home/etc/cloudflared-token' --exclude='home/etc/ddns.conf' --exclude='home/etc/ssl/privkey.pem' \
+    $existing -C "$work" . 2>/dev/null
+echo "  settings backup: $out ($(du -h "$out" | cut -f1))"
+
+if [ "${1:-}" = "--with-sites" ]; then
+    sout="$BACKUP_DIR/sites-$stamp.tar.gz"
+    tar czf "$sout" -C "$(dirname "$WEBROOT")" "$(basename "$WEBROOT")" && echo "  sites backup:    $sout ($(du -h "$sout" | cut -f1))"
+fi
+rm -rf "$work"
+
+# keep the newest 10 of each kind
+for kind in webserver sites; do
+    ls -1t "$BACKUP_DIR"/$kind-*.tar.gz 2>/dev/null | tail -n +11 | while read -r old; do rm -f "$old"; done
+done
+exit 0

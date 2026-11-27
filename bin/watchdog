@@ -1,0 +1,7 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# watchdog - started by Android's JobScheduler about every 15 minutes (see watchdog-install).
+# Android starts it, not Termux, so it still runs after Android has killed every Termux
+# process: exactly the outage that cron or a loop inside Termux cannot catch.
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+termux-wake-lock 2>/dev/null     # the wake lock dies with the app: take it again every time
+exec "$HOME/bin/ensure-services"

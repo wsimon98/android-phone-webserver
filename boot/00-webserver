@@ -1,0 +1,12 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# ~/.termux/boot/00-webserver - Termux:Boot runs this when the phone starts.
+# Also handy as a home-screen button: copy it to ~/.shortcuts/ (Termux:Widget).
+. /data/data/com.termux/files/home/bin/webserver-common.sh
+
+termux-wake-lock                 # ask Android not to put Termux to sleep
+"$HOME/bin/ensure-services"
+
+# Backgrounded: without the Termux:API app this call hangs for 25 s and would stall boot.
+[ -x "$HOME/bin/watchdog-install" ] && start_bg "$LOGS/watchdog-install.log" "$HOME/bin/watchdog-install"
+
+echo "booted $(ts)" >> "$LOGS/boot.log"

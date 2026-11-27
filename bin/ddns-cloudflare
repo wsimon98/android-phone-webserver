@@ -1,0 +1,41 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# ddns-cloudflare - keep DNS "A" records pointed at your home's public IP (option B,
+# port forwarding). Not needed with the Cloudflare tunnel (option A).
+#
+# Setup: create ~/etc/ddns.conf (chmod 600) containing
+#     CF_API_TOKEN=...            # Cloudflare API token: Zone > DNS > Edit, for that one zone
+#     CF_ZONE=example.com
+#     CF_RECORDS="example.com www.example.com blog.example.com"
+# Create each record once in the Cloudflare dashboard (type A, any IP); this script only
+# updates the IP. Then add to cron (crontab -e):
+#     */5 * * * * $HOME/bin/ddns-cloudflare >> $HOME/logs/ddns.log 2>&1
+# Needs: pkg install jq
+
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+CONF="$ETC/ddns.conf"
+[ -f "$CONF" ] || { echo "$(ts) no $CONF"; exit 1; }
+# shellcheck disable=SC1090
+. "$CONF"
+: "${CF_API_TOKEN:?missing in ddns.conf}" "${CF_ZONE:?missing in ddns.conf}" "${CF_RECORDS:?missing in ddns.conf}"
+
+# Our public IPv4, as Cloudflare sees it
+ip=$(curl -s --max-time 10 https://cloudflare.com/cdn-cgi/trace | sed -n 's/^ip=//p')
+case "$ip" in *.*.*.*) ;; *) echo "$(ts) could not get public IPv4 (got '$ip')"; exit 1 ;; esac
+[ "$ip" = "$(cat "$RUN/ddns.last" 2>/dev/null)" ] && exit 0
+
+api() { curl -s --max-time 20 -H "Authorization: Bearer $CF_API_TOKEN" -H "Content-Type: application/json" "$@"; }
+zone_id=$(api "https://api.cloudflare.com/client/v4/zones?name=$CF_ZONE" | jq -r '.result[0].id // empty')
+[ -n "$zone_id" ] || { echo "$(ts) zone $CF_ZONE not found (token permissions?)"; exit 1; }
+
+ok=1
+for name in $CF_RECORDS; do
+    rec_id=$(api "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records?type=A&name=$name" | jq -r '.result[0].id // empty')
+    if [ -z "$rec_id" ]; then echo "$(ts) no A record for $name: create it once in the dashboard"; ok=0; continue; fi
+    if api -X PATCH "https://api.cloudflare.com/client/v4/zones/$zone_id/dns_records/$rec_id" \
+           --data "{\"content\":\"$ip\"}" | jq -e '.success' >/dev/null; then
+        echo "$(ts) $name -> $ip"
+    else
+        echo "$(ts) update FAILED for $name"; ok=0
+    fi
+done
+[ $ok = 1 ] && echo "$ip" > "$RUN/ddns.last"

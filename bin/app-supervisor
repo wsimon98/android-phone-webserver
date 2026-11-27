@@ -1,0 +1,142 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# app-supervisor - keeps Python and Node sites running. Safe to run as often as you like
+# (site-watch runs it every 20 seconds); when nothing changed it only looks at file times.
+#
+# Reads ~/etc/apps.map (written by gen-sites):  <name> <port> <internal-port> <kind> <folder>
+#
+# Python (folder has app.py), run in the site folder itself:
+#   - app.py contains "Flask(" -> gunicorn -w 2 app:app   (any WSGI "app" object works)
+#   - otherwise                -> python3 app.py, with HOST and PORT set in the environment
+#   - requirements.txt         -> pip install -r requirements.txt whenever it changes
+# Node (folder has package.json):
+#   - copied to ~/apps/<name> first, because npm needs symlinks and Android's shared
+#     storage has none. node_modules lives only in the copy.
+#   - npm install --omit=dev whenever package.json / package-lock.json change
+#   - "npm start" if package.json has a start script, else node server.js|index.js|app.js
+#   - HOST, PORT and NODE_ENV=production are set in the environment
+#
+# Your app MUST listen on the PORT environment variable (and ideally HOST). nginx forwards
+# the site's public port to it.
+#
+# Any change to the site's files restarts it, EXCEPT changes inside private/, node_modules/,
+# .git/, __pycache__/ and *.db, *.sqlite*, *.log files: keep the data your app writes there.
+
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+
+take_lock app-supervisor || exit 0
+[ -f "$APPS_MAP" ] || : > "$APPS_MAP"
+
+fingerprint() {
+    find "$1" \( -name node_modules -o -name .git -o -name __pycache__ -o -name private \) -prune \
+         -o -type f ! -name '*.db' ! -name '*.sqlite*' ! -name '*.log' -printf '%T@ %s %P\n' 2>/dev/null \
+        | sort | cksum | cut -d' ' -f1
+}
+
+# running <name> <internal-port>: the pid in the pidfile is alive AND is ours (it carries
+# our port). PIDs get reused after a reboot, so a live pid alone proves nothing.
+running() {
+    local pid
+    pid=$(cat "$RUN/app-$1.pid" 2>/dev/null) || return 1
+    [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 1
+    grep -aq "PORT=$2" "/proc/$pid/environ" 2>/dev/null && return 0
+    grep -aq "127.0.0.1:$2" "/proc/$pid/cmdline" 2>/dev/null && return 0
+    return 1
+}
+
+# stop <name>: each app runs in its own process group (setsid), so npm and the node
+# process it spawned, or gunicorn and its workers, all go together.
+stop() {
+    local pid
+    pid=$(cat "$RUN/app-$1.pid" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+        sleep 2
+        kill -KILL -- "-$pid" 2>/dev/null
+    fi
+    rm -f "$RUN/app-$1.pid"
+}
+
+start_python() {  # name internal dir
+    local name=$1 internal=$2 dir=$3 log="$LOGS/app-$1.log" req sum
+    req="$dir/requirements.txt"
+    if [ -f "$req" ]; then
+        sum=$(cksum < "$req")
+        if [ "$sum" != "$(cat "$RUN/app-$name.req" 2>/dev/null)" ]; then
+            echo "$(ts) pip install -r requirements.txt" >> "$log"
+            if pip install -q -r "$req" >> "$log" 2>&1; then echo "$sum" > "$RUN/app-$name.req"
+            else echo "  !! $name: pip install failed, see $log"; fi
+        fi
+    fi
+    cd "$dir" || return 1
+    if grep -q 'Flask(' app.py 2>/dev/null; then
+        command -v gunicorn >/dev/null || pip install -q gunicorn >> "$log" 2>&1
+        # Newer gunicorn opens one shared control socket in ~/.gunicorn; give each site its own.
+        local ctl=""
+        gunicorn --help 2>/dev/null | grep -q -- '--control-socket ' && ctl="--control-socket $RUN/gunicorn-$name.ctl"
+        # shellcheck disable=SC2086
+        HOST=127.0.0.1 PORT=$internal setsid nohup gunicorn -w 2 -b "127.0.0.1:$internal" $ctl \
+            --access-logfile - --error-logfile - app:app >> "$log" 2>&1 < /dev/null &
+    else
+        HOST=127.0.0.1 PORT=$internal setsid nohup python3 app.py >> "$log" 2>&1 < /dev/null &
+    fi
+    echo $! > "$RUN/app-$name.pid"
+}
+
+start_node() {  # name internal dir
+    local name=$1 internal=$2 dir=$3 log="$LOGS/app-$1.log" dest="$APPS/$1" sum main
+    mkdir -p "$dest"
+    rsync -a --delete --exclude node_modules --exclude .git --exclude private "$dir/" "$dest/" >> "$log" 2>&1
+    sum=$(cat "$dest/package.json" "$dest/package-lock.json" 2>/dev/null | cksum)
+    if [ ! -d "$dest/node_modules" ] || [ "$sum" != "$(cat "$RUN/app-$name.deps" 2>/dev/null)" ]; then
+        echo "$(ts) npm install" >> "$log"
+        if (cd "$dest" && npm install --omit=dev --no-audit --no-fund >> "$log" 2>&1); then
+            echo "$sum" > "$RUN/app-$name.deps"
+        else
+            echo "  !! $name: npm install failed, see $log"
+        fi
+    fi
+    cd "$dest" || return 1
+    if grep -q '"start"[[:space:]]*:' package.json; then
+        HOST=127.0.0.1 PORT=$internal NODE_ENV=production SITE_PRIVATE="$dir/private" \
+            setsid nohup npm start >> "$log" 2>&1 < /dev/null &
+    else
+        for main in server.js index.js app.js; do [ -f "$main" ] && break; done
+        HOST=127.0.0.1 PORT=$internal NODE_ENV=production SITE_PRIVATE="$dir/private" \
+            setsid nohup node "$main" >> "$log" 2>&1 < /dev/null &
+    fi
+    echo $! > "$RUN/app-$name.pid"
+}
+
+wanted=" "
+while read -r name port internal kind dir; do
+    [ -z "$name" ] && continue
+    wanted="$wanted$name "
+    fp=$(fingerprint "$dir")
+    old=$(cat "$RUN/app-$name.fp" 2>/dev/null)
+    if running "$name" "$internal"; then
+        [ "$fp" = "$old" ] && continue
+        echo "  restarting $name (files changed)"
+        stop "$name"
+    fi
+    echo "$(ts) starting $kind app on 127.0.0.1:$internal" >> "$LOGS/app-$name.log"
+    case "$kind" in
+        python) start_python "$name" "$internal" "$dir" ;;
+        node)   start_node   "$name" "$internal" "$dir" ;;
+        *)      continue ;;
+    esac
+    echo "$fp" > "$RUN/app-$name.fp"
+    sleep 2
+    if running "$name" "$internal"; then echo "  started $name ($kind) on 127.0.0.1:$internal"
+    else echo "  !! $name did not stay up, see $LOGS/app-$name.log"; fi
+done < "$APPS_MAP"
+
+# stop apps that are gone, or that turned back into plain web sites
+for f in "$RUN"/app-*.pid; do
+    [ -f "$f" ] || continue
+    name=$(basename "$f" .pid); name=${name#app-}
+    case "$wanted" in *" $name "*) continue ;; esac
+    stop "$name"
+    rm -f "$RUN/app-$name.fp"
+    echo "  stopped $name (no longer an app)"
+done
+exit 0

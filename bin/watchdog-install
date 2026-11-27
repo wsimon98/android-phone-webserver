@@ -1,0 +1,22 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# watchdog-install - register ~/bin/watchdog with Android's JobScheduler, every 15 minutes
+# (Android's minimum). Needs the Termux:API APP (F-Droid) and `pkg install termux-api`.
+# Re-registering the same job id is harmless, so the boot script calls this every boot.
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+
+command -v termux-job-scheduler >/dev/null || { echo "$(ts) missing: pkg install termux-api"; exit 1; }
+
+# --battery-not-low false: a low battery must not stop the repair.
+# --network any: `--network none` silently registers NOTHING in some termux-api builds
+#   (exit code 0, no output, and it cancels the existing job). "any" waits for a network,
+#   which is fine: cron covers the no-network case.
+out=$(timeout 25 termux-job-scheduler --script "$HOME/bin/watchdog" --job-id 1001 \
+        --period-ms 900000 --persisted true --battery-not-low false --network any 2>&1)
+rc=$?
+if [ $rc -ne 0 ] || echo "$out" | grep -qiE 'not found|no such|error'; then
+    echo "$(ts) watchdog registration FAILED (rc=$rc): $out"
+    echo "  Install the Termux:API app from the SAME place you got Termux (F-Droid or GitHub)."
+    exit 1
+fi
+echo "$(ts) watchdog registered"
+timeout 15 termux-job-scheduler -p 2>&1 | grep -A3 1001

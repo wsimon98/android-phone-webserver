@@ -1,0 +1,20 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# cf-tunnel - run the Cloudflare tunnel in the foreground (ensure-services starts it detached).
+#   Dashboard tunnel (option A2): ~/etc/cloudflared-token holds the token -> run with it.
+#   Your own tunnel  (option A1): ~/.cloudflared/config.yml has a tunnel id -> run with it.
+#   Neither: exit quietly, so it is safe in the boot sequence before you set anything up.
+
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+
+CFG="$HOME/.cloudflared/config.yml"
+if [ -s "$ETC/cloudflared-token" ]; then
+    # token via environment, so it never shows up in `ps` output
+    TUNNEL_TOKEN=$(cat "$ETC/cloudflared-token")
+    export TUNNEL_TOKEN
+    exec cloudflared --no-autoupdate tunnel run
+elif grep -qE '^tunnel: [0-9a-f-]{36}' "$CFG" 2>/dev/null; then
+    exec cloudflared --no-autoupdate --config "$CFG" tunnel run
+else
+    echo "$(ts) no tunnel configured yet (docs/07-cloudflare-tunnel.md)"
+    exit 0
+fi

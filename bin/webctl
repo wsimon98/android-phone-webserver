@@ -1,0 +1,88 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# webctl - one command for everyday jobs.
+#
+#   webctl status                     what is running, every site and its address
+#   webctl start                      start anything that is down (same as the watchdog)
+#   webctl restart                    restart php-fpm, the tunnel and every app; reload nginx
+#   webctl rescan                     re-read the WEBSERVER folder and sites.map right now
+#   webctl publish <site> <hostname>  put a site on the internet at <hostname> (Cloudflare A1)
+#   webctl unpublish <site>           make a site local-only again
+#   webctl logs [site]                the last lines of the server log, or of one site
+#   webctl update [pkg...]            safe-update (backup, upgrade, restart, check)
+#   webctl backup [--with-sites]      backup-now
+
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+
+lan_ip() {
+    local i
+    i=$(ip -4 addr show wlan0 2>/dev/null | awk '/inet /{sub("/.*","",$2); print $2; exit}')
+    [ -z "$i" ] && i=$(ifconfig wlan0 2>/dev/null | awk '/inet /{print $2; exit}')
+    echo "$i"
+}
+
+svc() { if alive "$2"; then printf '  %-12s running\n' "$1"; else printf '  %-12s DOWN\n' "$1"; fi; }
+
+case "${1:-status}" in
+status)
+    echo "Services"
+    svc nginx 'nginx: master'
+    command -v php-fpm >/dev/null && svc php-fpm 'php-fpm: master'
+    [ -d "$PREFIX/var/lib/mysql/mysql" ] && svc mariadb 'bin/mariadbd '
+    svc site-watch 'bin/site-watch'
+    command -v crond >/dev/null && svc crond 'crond -n'
+    command -v sshd  >/dev/null && svc sshd '[s]shd'
+    if [ -s "$ETC/cloudflared-token" ] || [ -f "$HOME/.cloudflared/config.yml" ]; then
+        svc cloudflared 'cloudflared --no-autoupdate'
+    else
+        printf '  %-12s not set up\n' cloudflared
+    fi
+    ip=$(lan_ip); [ -z "$ip" ] && ip="<phone-ip>"
+    echo
+    echo "Sites (folder: $WEBROOT)"
+    printf '  %-16s %-6s %-7s %-5s %s\n' SITE PORT KIND HTTP "ADDRESSES"
+    while read -r name port hosts _; do
+        case "$name" in ''|'#'*) continue ;; esac
+        dir="$WEBROOT/$name"
+        if [ -d "$dir" ]; then kind=$(site_kind "$dir"); else kind=missing; fi
+        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$port/")
+        addr="http://$ip:$port"
+        [ "$hosts" != "-" ] && [ -n "$hosts" ] && addr="$addr  https://$(echo "$hosts" | sed 's/,/  https:\/\//g')"
+        printf '  %-16s %-6s %-7s %-5s %s\n' "$name" "$port" "$kind" "$code" "$addr"
+    done < "$SITES_MAP"
+    ;;
+start)
+    "$HOME/bin/ensure-services"; "$0" status ;;
+restart)
+    for pat in 'php-fpm: master' 'cloudflared --no-autoupdate'; do
+        for p in $(pgrep -f "$pat" 2>/dev/null); do [ "$p" = "$$" ] || kill "$p" 2>/dev/null; done
+    done
+    "$PREFIX/bin/nginx" -s reload 2>/dev/null
+    rm -f "$RUN"/app-*.fp
+    "$HOME/bin/ensure-services"; "$HOME/bin/app-supervisor"; "$0" status ;;
+rescan)
+    "$HOME/bin/gen-sites"; "$HOME/bin/gen-cf-ingress"; "$HOME/bin/app-supervisor" ;;
+publish)
+    site=${2:?usage: webctl publish <site> <hostname>}; host=${3:?usage: webctl publish <site> <hostname>}
+    grep -qE "^$site[[:space:]]" "$SITES_MAP" || { echo "no site '$site' in $SITES_MAP (run: webctl rescan)"; exit 1; }
+    cp "$SITES_MAP" "$SITES_MAP.bak"
+    awk -v s="$site" -v h="$host" '$1==s { if ($3=="-"||$3=="") $3=h; else if (index(","$3",", ","h",")==0) $3=$3","h }
+        { if ($1==s) printf "%-16s %-6s %s\n", $1, $2, $3; else print }' "$SITES_MAP.bak" > "$SITES_MAP"
+    if [ ! -f "$ETC/cloudflared-token" ] && [ -f "$HOME/.cloudflared/cert.pem" ]; then
+        cloudflared tunnel route dns "$TUNNEL_NAME" "$host" || echo "!! DNS route failed: is $host in a domain on your Cloudflare account?"
+    elif [ -f "$ETC/cloudflared-token" ]; then
+        echo "Dashboard tunnel: in Cloudflare add the public hostname $host -> http://localhost:$(awk -v s="$site" '$1==s{print $2}' "$SITES_MAP")"
+    fi
+    "$HOME/bin/gen-sites"; "$HOME/bin/gen-cf-ingress" ;;
+unpublish)
+    site=${2:?usage: webctl unpublish <site>}
+    cp "$SITES_MAP" "$SITES_MAP.bak"
+    awk -v s="$site" '{ if ($1==s) printf "%-16s %-6s %s\n", $1, $2, "-"; else print }' "$SITES_MAP.bak" > "$SITES_MAP"
+    echo "(the DNS record still exists in Cloudflare; delete it there if you want the name gone)"
+    "$HOME/bin/gen-sites"; "$HOME/bin/gen-cf-ingress" ;;
+logs)
+    if [ -n "${2:-}" ]; then tail -n 40 "$LOGS/app-$2.log" "$LOGS/site-$2.access.log" 2>/dev/null
+    else tail -n 15 "$LOGS/watchdog.log" "$LOGS/site-watch.log" "$LOGS/nginx-error.log" "$LOGS/cloudflared.log" 2>/dev/null; fi ;;
+update)  shift; exec "$HOME/bin/safe-update" "$@" ;;
+backup)  shift; exec "$HOME/bin/backup-now" "$@" ;;
+*)       sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

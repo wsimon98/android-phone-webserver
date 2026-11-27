@@ -1,0 +1,88 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# ensure-services - start whatever is down, leave alone whatever is up. Run it any time.
+#
+# The ONE code path used by everything that starts the server:
+#   ~/.termux/boot/00-webserver  (phone boot, via Termux:Boot)
+#   ~/bin/watchdog               (every 15 min, started by Android's JobScheduler)
+#   cron                         (every 5 min)
+#   `webctl start`
+# If you add a service, add it here, or it will not come back after Android kills it.
+
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+set -u
+
+LOG="$LOGS/watchdog.log"
+say() { echo "$(ts) $*" >> "$LOG"; }
+
+take_lock ensure-services || exit 0
+REPAIRED=""
+
+# ---- sshd (how you get in to fix things; port 8022, key login only) ----
+if command -v sshd >/dev/null && ! alive '[s]shd'; then
+    REPAIRED="$REPAIRED sshd"; sshd 2>/dev/null
+fi
+
+# ---- MariaDB (only if installed and initialised) ----
+# The trailing space keeps the pattern off the mariadbd-safe wrapper.
+if [ -d "$PREFIX/var/lib/mysql/mysql" ] && ! alive 'bin/mariadbd '; then
+    REPAIRED="$REPAIRED mariadb"
+    start_bg "$LOGS/mariadb.log" mariadbd-safe --datadir="$PREFIX/var/lib/mysql"
+    sleep 6
+fi
+
+# ---- php-fpm ----
+if command -v php-fpm >/dev/null; then
+    if ! { [ -S "$PREFIX/var/run/php-fpm.sock" ] && alive 'php-fpm: master'; }; then
+        REPAIRED="$REPAIRED php-fpm"
+        for p in $(pgrep -f 'php-fpm: ' 2>/dev/null); do kill "$p" 2>/dev/null; done
+        sleep 1
+        start_bg "$LOGS/php-fpm.log" php-fpm -F
+        sleep 3
+    fi
+fi
+
+# ---- nginx: functional check on the front door ----
+# Connection refused = nginx is gone. Any HTTP answer, even a 404 or 502, = nginx is fine.
+if ! curl -s -o /dev/null --max-time 8 "http://127.0.0.1:$FRONT_PORT/"; then
+    REPAIRED="$REPAIRED nginx"
+    "$HOME/bin/gen-sites" >> "$LOGS/gen-sites.log" 2>&1
+    sleep 2
+fi
+
+# ---- Cloudflare tunnel (only once one is configured) ----
+if { [ -s "$ETC/cloudflared-token" ] || grep -qE '^tunnel: [0-9a-f-]{36}' "$HOME/.cloudflared/config.yml" 2>/dev/null; } \
+   && ! alive 'cloudflared --no-autoupdate'; then
+    REPAIRED="$REPAIRED cloudflared"
+    start_bg "$LOGS/cloudflared.log" "$HOME/bin/cf-tunnel"
+fi
+
+# ---- site-watch (folder changes + Python/Node apps) ----
+if ! alive 'bin/site-watch'; then
+    REPAIRED="$REPAIRED site-watch"
+    start_bg /dev/null "$HOME/bin/site-watch"
+fi
+
+# ---- crond: runs this script every 5 minutes ----
+# Deliberately mutual with the JobScheduler watchdog: Android starts the watchdog even
+# when every Termux process has been killed, and the watchdog brings cron back; cron
+# covers the 15-minute gaps between watchdog runs and works without network.
+if command -v crond >/dev/null && ! alive 'crond -n'; then
+    REPAIRED="$REPAIRED crond"
+    start_bg "$LOGS/crond.log" crond -n
+fi
+
+if [ -n "$REPAIRED" ]; then
+    say "started:$REPAIRED"
+    # Clues for "why did it die?" If the Termux app pid changed, Android killed the whole
+    # app (low memory, force stop). If it is the same, the phantom process killer reaped
+    # the children (docs/09-keep-it-running.md).
+    {
+        echo "===== $(ts) started:$REPAIRED"
+        echo "termux app pid: $(pgrep -f 'com.termux$' 2>/dev/null | head -1)"
+        timeout 10 logcat -b events -d 2>/dev/null | grep -iE 'am_kill|am_proc_died|phantom' | tail -20
+    } >> "$LOGS/kill-evidence.log" 2>/dev/null
+else
+    say "ok"
+fi
+if [ "$(wc -l < "$LOG")" -gt 3000 ]; then tail -1500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
+exit 0

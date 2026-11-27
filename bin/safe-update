@@ -1,0 +1,70 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# safe-update - update every Termux package without stranding the server (or you).
+#
+# Why not just `pkg upgrade`? An upgrade can replace a library that sshd, nginx and the
+# rest are using, and kill them, including the ssh session you typed it in. Then nothing
+# is running and you are locked out until someone touches the phone.
+#
+# So this script: runs itself detached (survives your ssh session dying), takes a backup
+# first, keeps YOUR config files when a package ships a new one, upgrades the database
+# files if MariaDB changed, restarts everything, and checks every site answers.
+#
+#   safe-update            update everything
+#   safe-update <pkg...>   install / update just these packages the same safe way
+# Progress: tail -f ~/logs/safe-update.log
+
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+LOG="$LOGS/safe-update.log"
+
+if [ "${SAFE_UPDATE_DETACHED:-}" != 1 ]; then
+    SAFE_UPDATE_DETACHED=1 setsid nohup "$0" "$@" >> "$LOG" 2>&1 < /dev/null &
+    echo "Updating in the background (safe if your connection drops)."
+    echo "Follow along with:  tail -f $LOG"
+    exit 0
+fi
+
+set -x
+echo "===== safe-update started $(ts) args: $*"
+termux-wake-lock 2>/dev/null
+"$HOME/bin/backup-now" || echo "!! backup failed, continuing anyway"
+
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS="-y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+pkg update -y < /dev/null
+if [ $# -gt 0 ]; then
+    # shellcheck disable=SC2086
+    apt-get $APT_OPTS install "$@" < /dev/null
+else
+    # shellcheck disable=SC2086
+    apt-get $APT_OPTS full-upgrade < /dev/null
+fi
+
+# Restart the long-running programs so they use the new versions. Exact PIDs only.
+for pat in 'php-fpm: master' 'cloudflared --no-autoupdate' 'bin/site-watch'; do
+    for p in $(pgrep -f "$pat" 2>/dev/null); do
+        [ "$p" = "$$" ] || [ "$p" = "$PPID" ] && continue
+        kill "$p" 2>/dev/null
+    done
+done
+"$PREFIX/bin/nginx" -s reload 2>/dev/null
+rm -f "$RUN"/app-*.fp           # makes app-supervisor restart every Python/Node app
+"$HOME/bin/ensure-services"
+
+# MariaDB: a new major version needs its system tables upgraded
+if [ -d "$PREFIX/var/lib/mysql/mysql" ]; then
+    sleep 5
+    mariadb-upgrade -u root 2>/dev/null || mariadb-upgrade -u "$(whoami)" 2>/dev/null || true
+fi
+"$HOME/bin/app-supervisor"
+
+sleep 30        # let site-watch finish restarting apps before judging them
+set +x
+echo "----- site check $(ts)"
+fail=0
+while read -r name port hosts _; do
+    case "$name" in ''|'#'*) continue ;; esac
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "http://127.0.0.1:$port/")
+    echo "  $name (port $port): HTTP $code"
+    case "$code" in 2*|3*|401|403) ;; *) fail=1 ;; esac
+done < "$SITES_MAP"
+[ $fail = 0 ] && echo "===== safe-update OK $(ts)" || echo "===== safe-update DONE WITH PROBLEMS $(ts): see above; your backup is in $BACKUP_DIR"

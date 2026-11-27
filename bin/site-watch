@@ -1,0 +1,27 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# site-watch - runs forever (started by ensure-services). Every 20 seconds:
+#   * if a site folder was added/removed/renamed, sites.map changed, or a site changed
+#     kind (app.py / package.json / html/ / index.php appeared or vanished):
+#     re-run gen-sites and gen-cf-ingress
+#   * always run app-supervisor, which restarts Python/Node apps whose files changed
+# It polls instead of using inotify because inotify does not work reliably on
+# Android's FUSE shared storage.
+
+. "$HOME/bin/webserver-common.sh" 2>/dev/null || . /data/data/com.termux/files/home/bin/webserver-common.sh
+
+LOG="$LOGS/site-watch.log"
+last=""
+while true; do
+    now="$(ls -1 "$WEBROOT" 2>/dev/null | cksum)|$(cksum < "$SITES_MAP" 2>/dev/null)|$(find "$WEBROOT" -maxdepth 3 \( -name app.py -o -name package.json -o -name index.php -o -name html \) 2>/dev/null | sort | cksum)"
+    if [ "$now" != "$last" ]; then
+        echo "$(ts) change detected" >> "$LOG"
+        "$HOME/bin/gen-sites"      >> "$LOG" 2>&1
+        "$HOME/bin/gen-cf-ingress" >> "$LOG" 2>&1
+        # gen-sites may have added new folders to sites.map; take the fingerprint after it
+        last="$(ls -1 "$WEBROOT" 2>/dev/null | cksum)|$(cksum < "$SITES_MAP" 2>/dev/null)|$(find "$WEBROOT" -maxdepth 3 \( -name app.py -o -name package.json -o -name index.php -o -name html \) 2>/dev/null | sort | cksum)"
+    fi
+    "$HOME/bin/app-supervisor" >> "$LOG" 2>&1
+    # keep the log small
+    if [ "$(wc -l < "$LOG")" -gt 5000 ]; then tail -2000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
+    sleep 20
+done
